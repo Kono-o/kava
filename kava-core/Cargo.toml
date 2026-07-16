@@ -1,0 +1,10 @@
+[package]
+name = "kava-core"
+version = "0.1.0"
+edition = "2021"
+description = "Ported cavacore.c — pure DSP for audio visualization, no I/O"
+license = "MIT"
+
+[dependencies]
+realfft = "3.5"
+thiserror = "2"

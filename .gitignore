@@ -1,0 +1,21 @@
+# The cloned C reference project — local reading/parity-testing material only,
+# never part of this Rust project, never committed.
+/cava-reference/
+
+# Parity test harness build artifacts (compiled cavacore.o/.a, C test binaries,
+# any bindgen output cached to disk, dumped comparison fixture files).
+/parity-tests/target/
+/parity-tests/*.o
+/parity-tests/*.a
+/parity-tests/fixtures/*.csv
+/parity-tests/fixtures/*.bin
+
+# Standard Rust build output
+/target/
+**/target/
+
+# Editor/OS cruft
+.vscode/
+.idea/
+*.swp
+.DS_Store

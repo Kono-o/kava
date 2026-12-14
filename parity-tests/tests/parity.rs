@@ -1,295 +1,214 @@
-use kava_core::{Analyzer, ChannelCount};
-use parity_tests::CavaRef;
+//! kava-core vs cavacore.c on identical input.
+
+use kava_core::{Analyzer, ChannelCount, Config};
+use parity_tests::{CavaParams, CavaRef};
 use std::f64::consts::PI;
 
-const EPSILON: f64 = 1e-4;
+/// Relative tolerance for bar values; FFT implementations differ only in rounding.
+const REL: f64 = 1e-6;
+/// Absolute tolerance near zero.
+const ABS: f64 = 1e-9;
 
-fn compare_outputs(c_out: &[f64], r_out: &[kava_core::BandValue], label: &str) {
-    assert_eq!(
-        c_out.len(),
-        r_out.len(),
-        "{label}: output length mismatch: C={} Rust={}",
-        c_out.len(),
-        r_out.len()
-    );
-    for (i, (c_val, r_val)) in c_out.iter().zip(r_out.iter()).enumerate() {
-        let diff = (c_val - r_val.value as f64).abs();
-        let rel = if c_val.abs() > 1e-10 {
-            diff / c_val.abs()
-        } else {
-            diff
-        };
-        assert!(
-            rel < EPSILON || diff < EPSILON,
-            "{label}: band {i} mismatch: C={c_val:.10} Rust={:.10} (diff={diff:.2e}, rel={rel:.2e})",
-            r_val.value,
-        );
-    }
+fn pair(p: CavaParams) -> (CavaRef, Analyzer) {
+    let c = CavaRef::new(p).expect("C init failed");
+    let cfg = Config {
+        sample_rate: p.rate,
+        channels: ChannelCount::from_count(p.channels as usize).unwrap(),
+        bars: p.bars as usize,
+        low_cutoff: p.low as u32,
+        high_cutoff: p.high as u32,
+        autosens: p.autosens,
+        noise_reduction: p.noise_reduction,
+        ..Config::default()
+    };
+    let r = Analyzer::with_config(cfg).expect("Rust init failed");
+    (c, r)
 }
 
-fn generate_sine(freq: f64, sample_rate: f64, num_samples: usize, amplitude: f64) -> Vec<f64> {
-    (0..num_samples)
-        .map(|i| amplitude * (2.0 * PI * freq * i as f64 / sample_rate).sin())
-        .collect()
+fn params() -> CavaParams {
+    CavaParams { bars: 32, rate: 44_100, channels: 1, autosens: true, noise_reduction: 0.77, low: 50, high: 10_000 }
 }
 
-fn generate_white_noise(num_samples: usize, amplitude: f64) -> Vec<f64> {
-    // Deterministic "random" using a simple LCG
-    let mut state: u64 = 12345;
-    (0..num_samples)
-        .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let val = ((state >> 33) as i32) as f64 / (i32::MAX as f64);
-            val * amplitude
-        })
-        .collect()
+fn close(c: f64, r: f64) -> bool {
+    let diff = (c - r).abs();
+    diff <= ABS || diff <= REL * c.abs().max(r.abs())
 }
 
-fn run_parity_test(
-    sample_rate: u32,
-    channels: ChannelCount,
-    bars: usize,
-    low_hz: f32,
-    high_hz: f32,
-    autosens: bool,
-    noise_reduction: f64,
-    frames: Vec<Vec<f64>>,
-    label: &str,
-) {
-    let n_ch = channels.as_int();
-    let mut c_ref = CavaRef::new(
-        bars as i32,
-        sample_rate as i32,
-        n_ch as i32,
-        if autosens { 1 } else { 0 },
-        noise_reduction,
-        low_hz as i32,
-        high_hz as i32,
-    );
-
-    let mut analyzer = Analyzer::new(sample_rate, channels).unwrap();
-    if bars != 32 {
-        analyzer.set_bars(bars).unwrap();
-    }
-    if low_hz != 50.0 || high_hz != 8000.0 {
-        analyzer.set_cutoffs(low_hz, high_hz).unwrap();
-    }
-    if !autosens {
-        analyzer.set_autosens(false);
-    }
-    if (noise_reduction - 0.77).abs() > 1e-10 {
-        analyzer.set_noise_reduction(noise_reduction);
-    }
-
-    for (frame_idx, frame_data) in frames.iter().enumerate() {
-        // Feed to C reference (f64)
-        let c_out = c_ref.execute(frame_data);
-
-        // Feed to Rust Analyzer (convert to f32)
-        let f32_input: Vec<f32> = frame_data.iter().map(|&v| v as f32).collect();
-        let r_frame = analyzer.process(&f32_input).unwrap();
-
-        compare_outputs(&c_out, &r_frame.bands, &format!("{label} frame {frame_idx}"));
-    }
+fn check_plan(c: &CavaRef, r: &Analyzer, label: &str) {
+    assert_eq!(c.cut_off_frequency(), r.band_edges(), "{label}: cut_off_frequency");
+    let (lo, hi, eq, bass) = r.plan_internals();
+    let (clo, chi) = c.bins();
+    assert_eq!(clo, lo, "{label}: lower bins");
+    assert_eq!(chi, hi, "{label}: upper bins");
+    assert_eq!(c.bass_bars(), bass, "{label}: bass bars");
+    assert_eq!(c.eq(), eq, "{label}: eq");
 }
 
-#[test]
-fn parity_silence_mono() {
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        vec![vec![0.0; 1024]; 50],
-        "silence_mono",
-    );
-}
-
-#[test]
-fn parity_silence_stereo() {
-    let mut frames = Vec::new();
-    for _ in 0..50 {
-        let mut frame = Vec::new();
-        for _ in 0..512 {
-            frame.push(0.0);
-            frame.push(0.0);
+fn run(p: CavaParams, frames: &[Vec<f64>], label: &str) {
+    let (mut c, mut r) = pair(p);
+    check_plan(&c, &r, label);
+    let mut nonzero = false;
+    for (i, frame) in frames.iter().enumerate() {
+        let co = c.execute(frame);
+        let ro = r.process_raw(frame);
+        assert_eq!(co.len(), ro.len());
+        for (b, (&cv, &rv)) in co.iter().zip(ro).enumerate() {
+            assert!(close(cv, rv), "{label}: frame {i} bar {b}: C={cv:.12e} Rust={rv:.12e}");
+            nonzero |= cv != 0.0;
         }
-        frames.push(frame);
+        assert!(close(c.sens(), r.sensitivity()), "{label}: frame {i} sens");
+        assert!(close(c.framerate(), r.framerate_estimate()), "{label}: frame {i} framerate");
     }
-    run_parity_test(
-        44100,
-        ChannelCount::Stereo,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "silence_stereo",
-    );
+    let silent_input = frames.iter().all(|f| f.iter().all(|&s| s == 0.0));
+    assert!(silent_input || nonzero, "{label}: test produced only zeros");
 }
 
-#[test]
-fn parity_bass_sine_mono() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..60)
-        .map(|_| generate_sine(80.0, sample_rate, 1024, 16000.0))
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "bass_sine_80hz_mono",
-    );
-}
-
-#[test]
-fn parity_treble_sine_mono() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..60)
-        .map(|_| generate_sine(8000.0, sample_rate, 1024, 16000.0))
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "treble_sine_8000hz_mono",
-    );
-}
-
-#[test]
-fn parity_sine_sweep_mono() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..200)
-        .map(|frame_idx| {
-            let freq = 50.0 + (frame_idx as f64 / 200.0) * 9950.0;
-            generate_sine(freq, sample_rate, 1024, 16000.0)
+/// Continuous-phase sine chunks.
+fn sine(freqs: &[f64], rate: f64, chunk: usize, n: usize, amp: f64) -> Vec<Vec<f64>> {
+    let ch = freqs.len();
+    (0..n)
+        .map(|k| {
+            (0..chunk)
+                .flat_map(|i| {
+                    let t = (k * chunk + i) as f64 / rate;
+                    freqs.iter().map(move |f| amp * (2.0 * PI * f * t).sin()).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
         })
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "sine_sweep_50_10000hz_mono",
-    );
+        .collect()
 }
 
-#[test]
-fn parity_white_noise_mono() {
-    let frames: Vec<Vec<f64>> = (0..100)
-        .map(|_| generate_white_noise(1024, 8000.0))
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "white_noise_mono",
-    );
-}
-
-#[test]
-fn parity_loud_to_silence_mono() {
-    let sample_rate = 44100.0;
-    let mut frames: Vec<Vec<f64>> = (0..30)
-        .map(|_| generate_sine(440.0, sample_rate, 1024, 16000.0))
-        .collect();
-    frames.extend((0..60).map(|_| vec![0.0; 1024]));
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "loud_to_silence_mono",
-    );
-}
-
-#[test]
-fn parity_stereo_sine() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..50)
+fn noise(len: usize, n: usize, amp: f64, seed: u64) -> Vec<Vec<f64>> {
+    let mut s = seed;
+    (0..n)
         .map(|_| {
-            let left = generate_sine(200.0, sample_rate, 512, 16000.0);
-            let right = generate_sine(400.0, sample_rate, 512, 16000.0);
-            left.into_iter()
-                .zip(right)
-                .flat_map(|(l, r)| [l, r])
+            (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s >> 33) as f64 / (1u64 << 31) as f64 * 2.0 - 1.0) * amp
+                })
                 .collect()
         })
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Stereo,
-        32,
-        50.0,
-        10000.0,
-        true,
-        0.77,
-        frames,
-        "stereo_sine",
-    );
+        .collect()
 }
 
 #[test]
-fn parity_non_default_bars_and_cutoffs() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..50)
-        .map(|_| generate_sine(500.0, sample_rate, 1024, 16000.0))
-        .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        16,
-        100.0,
-        5000.0,
-        true,
-        0.77,
-        frames,
-        "non_default_bars16_cutoffs_100_5000",
-    );
+fn silence_mono() {
+    run(params(), &vec![vec![0.0; 1024]; 50], "silence mono");
 }
 
 #[test]
-fn parity_no_autosens_mono() {
-    let sample_rate = 44100.0;
-    let frames: Vec<Vec<f64>> = (0..50)
-        .map(|_| generate_sine(440.0, sample_rate, 1024, 16000.0))
+fn silence_stereo() {
+    run(CavaParams { channels: 2, ..params() }, &vec![vec![0.0; 1024]; 50], "silence stereo");
+}
+
+#[test]
+fn bass_80hz() {
+    run(params(), &sine(&[80.0], 44_100.0, 735, 120, 16_000.0), "80 Hz");
+}
+
+#[test]
+fn treble_8khz() {
+    run(params(), &sine(&[8000.0], 44_100.0, 735, 120, 16_000.0), "8 kHz");
+}
+
+#[test]
+fn sweep() {
+    let frames: Vec<Vec<f64>> = (0..300)
+        .map(|k| {
+            let f = 50.0 + k as f64 / 300.0 * 9950.0;
+            (0..735).map(|i| 12_000.0 * (2.0 * PI * f * i as f64 / 44_100.0).sin()).collect()
+        })
         .collect();
-    run_parity_test(
-        44100,
-        ChannelCount::Mono,
-        32,
-        50.0,
-        10000.0,
-        false,
-        0.77,
-        frames,
-        "no_autosens_mono",
-    );
+    run(params(), &frames, "sweep");
+}
+
+#[test]
+fn white_noise_levels() {
+    for amp in [100.0, 4_000.0, 32_000.0] {
+        run(params(), &noise(735, 150, amp, amp as u64), &format!("noise {amp}"));
+    }
+}
+
+#[test]
+fn loud_then_silence() {
+    let mut frames = sine(&[440.0], 44_100.0, 735, 40, 30_000.0);
+    frames.extend(std::iter::repeat_n(vec![0.0; 735], 120));
+    frames.extend(sine(&[440.0], 44_100.0, 735, 40, 300.0));
+    run(params(), &frames, "loud then silence");
+}
+
+#[test]
+fn stereo_distinct_channels() {
+    run(CavaParams { channels: 2, ..params() }, &sine(&[200.0, 3000.0], 44_100.0, 735, 120, 16_000.0), "stereo");
+}
+
+#[test]
+fn stereo_noise_48k() {
+    run(CavaParams { channels: 2, rate: 48_000, bars: 50, ..params() }, &noise(1600, 150, 9_000.0, 7), "stereo 48k");
+}
+
+#[test]
+fn no_autosens() {
+    run(CavaParams { autosens: false, ..params() }, &sine(&[440.0, ], 44_100.0, 735, 100, 16_000.0), "no autosens");
+}
+
+#[test]
+fn bars_and_cutoffs() {
+    for (bars, low, high) in [(16, 100, 5000), (1, 50, 10_000), (128, 20, 20_000), (200, 30, 16_000), (8, 400, 1000)] {
+        let p = CavaParams { bars, low, high, ..params() };
+        run(p, &noise(735, 60, 8_000.0, bars as u64), &format!("bars {bars} {low}-{high}"));
+    }
+}
+
+#[test]
+fn odd_sample_rates() {
+    for (rate, high) in [(8_000, 3_900), (22_050, 10_000), (96_000, 20_000), (192_000, 20_000), (384_000, 20_000)] {
+        let p = CavaParams { rate, high, ..params() };
+        let chunk = (rate / 60) as usize;
+        run(p, &noise(chunk, 40, 8_000.0, rate as u64), &format!("rate {rate}"));
+    }
+}
+
+#[test]
+fn noise_reduction_range() {
+    for nr in [0.0, 0.1, 0.3, 0.95] {
+        run(CavaParams { noise_reduction: nr, ..params() }, &noise(735, 80, 8_000.0, 3), &format!("nr {nr}"));
+    }
+}
+
+#[test]
+fn variable_chunks_and_skips() {
+    let mut s = 99u64;
+    let frames: Vec<Vec<f64>> = (0..200)
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = ((s >> 40) % 3000) as usize; // includes 0 (frame skip) and > buffer size
+            noise(len, 1, 6_000.0, s).pop().unwrap()
+        })
+        .collect();
+    run(CavaParams { channels: 2, ..params() }, &frames, "variable chunks");
+}
+
+#[test]
+fn init_errors_match() {
+    let bad = [
+        CavaParams { rate: 0, ..params() },
+        CavaParams { bars: 0, ..params() },
+        CavaParams { bars: 3000, ..params() },
+        CavaParams { low: 0, ..params() },
+        CavaParams { low: 5000, high: 4000, ..params() },
+        CavaParams { high: 30_000, ..params() },
+    ];
+    for p in bad {
+        assert!(CavaRef::new(p).is_err(), "C accepted {p:?}");
+        let cfg = Config {
+            sample_rate: p.rate,
+            bars: p.bars as usize,
+            low_cutoff: p.low as u32,
+            high_cutoff: p.high as u32,
+            ..Config::default()
+        };
+        assert!(Analyzer::with_config(cfg).is_err(), "Rust accepted {p:?}");
+    }
 }

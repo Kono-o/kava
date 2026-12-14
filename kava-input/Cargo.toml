@@ -1,26 +1,31 @@
 [package]
 name = "kava-input"
-version = "0.1.0"
-edition = "2021"
-description = "AudioSource trait and capture backend implementations for kava"
-license = "MIT"
+description = "Audio capture backends for kava: PulseAudio/PipeWire, ALSA, JACK, FIFO"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["audio", "capture", "pulseaudio", "alsa", "jack"]
+categories = ["multimedia::audio"]
 
 [dependencies]
-kava-core = { path = "../kava-core" }
-thiserror = "2"
-libc = "0.2"
-
-# Backend crates (all optional, behind feature flags)
-alsa = { version = "0.9", optional = true }
-jack = { version = "0.11", optional = true }
-libpulse-binding = { version = "2", optional = true }
-libpulse-simple-binding = { version = "2", optional = true }
-pipewire = { version = "0.8", optional = true }
+kava-core.workspace = true
+thiserror.workspace = true
+libc = { workspace = true, optional = true }
+alsa = { workspace = true, optional = true }
+jack = { workspace = true, optional = true }
+libpulse-binding = { workspace = true, optional = true }
+libpulse-simple-binding = { workspace = true, optional = true }
 
 [features]
-default = ["fifo"]
-pipewire = ["dep:pipewire"]
+default = ["pulse", "alsa", "fifo"]
+## PulseAudio, and PipeWire through pipewire-pulse.
 pulse = ["dep:libpulse-binding", "dep:libpulse-simple-binding"]
-alsa = ["dep:alsa"]
+alsa = ["dep:alsa", "dep:libc"]
 jack = ["dep:jack"]
-fifo = []
+## Named pipe of raw samples (mpd, parec, ...).
+fifo = ["dep:libc"]
+
+[lints]
+workspace = true

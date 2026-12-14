@@ -1,21 +1,27 @@
 [package]
 name = "kava-lib"
-version = "0.1.0"
-edition = "2021"
-description = "Facade crate for kava — audio visualization library for Linux"
-license = "MIT"
+description = "kava as a library: audio capture plus cava's analysis, one frame at a time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["audio", "visualizer", "cava", "spectrum"]
+categories = ["multimedia::audio"]
+
+[lib]
+name = "kava"
 
 [dependencies]
-kava-core = { path = "../kava-core" }
-kava-input = { path = "../kava-input", default-features = false }
-arc-swap = "1"
-crossbeam-channel = "0.5"
-thiserror = "2"
+kava-core.workspace = true
+kava-input.workspace = true
 
 [features]
-default = ["fifo"]
-fifo = ["kava-input/fifo"]
-pipewire = ["kava-input/pipewire"]
+default = ["pulse", "alsa", "fifo"]
 pulse = ["kava-input/pulse"]
 alsa = ["kava-input/alsa"]
 jack = ["kava-input/jack"]
+fifo = ["kava-input/fifo"]
+
+[lints]
+workspace = true

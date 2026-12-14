@@ -1,396 +1,297 @@
 # Kava: Project Specification
 
+> Revision 2. The first revision described a library only, with rendering and MPRIS as non-goals.
+> The project's product is now **kava-tui**, a modern, fully scriptable terminal visualizer. The
+> library crates exist to serve it and stay usable on their own. "What changed and why" is listed
+> in section 10.
+
 ## 1. What this project is
 
-Kava is a Rust reimplementation of [cava](https://github.com/karlstav/cava) (Console-based Audio
-Visualizer for ALSA) as a **library**, not an application. Cava is a terminal program that captures
-audio, runs it through an FFT-based analyzer, and renders bars to a terminal or SDL window. Kava
-keeps the capture-and-analyze half and throws away all of cava's rendering. In its place, Kava
-exposes a clean, dynamically-configurable Rust API that hands back structured numerical data every
-frame. What to draw with that data, and how, is entirely the caller's problem — a terminal renderer,
-a GPU shader, a GTK widget, a game HUD, whatever.
+Kava is a Rust take on [cava](https://github.com/karlstav/cava) for Linux, in two layers:
 
-Cava earns its correctness from years of hand-tuned constants (EQ curves, gravity/fall physics,
-autosens behavior) that make the bars *feel* musical rather than just numerically accurate. None of
-that tuning is up for revision in this project — the goal is a faithful, verified port, not a
-redesign of the DSP. The redesign is entirely in the API/architecture layer around it.
+1. **A faithful port of cava's DSP** (`kava-core`), plus capture backends (`kava-input`) and a small
+   facade that ties them together the way cava's main loop does (`kava-lib`). The output must be
+   numerically identical to cavacore, verified against the C code.
+2. **kava-tui**: the terminal visualizer (binary `kava`). It is built on katatui and konfig
+   (from `kono-utils`) and configured in Lua. Everything visible is scriptable: shape, direction,
+   layout, colors, peaks, overlays, keys, and live reactions to audio and to the media player
+   (MPRIS).
 
-Linux only. No macOS/Windows support, no plans for it.
+The DSP is not up for redesign: cava's tuned constants and edge cases are the reason to port
+instead of reinvent. Everything around it is.
+
+Linux only.
 
 ## 2. Reference material
-
-Clone the original before doing anything else, into the current working directory (this clone is
-reference material only — see section 3.1 and the `.gitignore` in section 3.2 for why it must never
-be committed to the project's own repo):
 
 ```
 git clone --depth 1 https://github.com/karlstav/cava.git ./cava-reference
 ```
 
-The two files that matter most:
-
-- `cavacore.c` / `cavacore.h` (~700 lines) — the DSP core: FFT setup, log-spaced frequency bucket
-  assignment, hardcoded EQ compensation curve, gravity/peak/integral smoothing, autosens (automatic
-  gain). This is the thing being ported into `kava-core`.
-- `input/*.c` / `input/*.h` — one file per capture backend (alsa, pulse, pipewire, jack, fifo, sndio,
-  oss, portaudio, coreaudio, winscap, shmem). Only five matter here: **pipewire, pulse, alsa, jack,
-  fifo**. Study these for the actual capture logic (open device, negotiate format, read loop,
-  shutdown), not for their CLI/config integration in `cava.c`/`config.c` — that plumbing is being
-  replaced by the Rust API and should not be ported.
-
-Do not port `cava.c`, `config.c`, or anything under `output/`. Those are the CLI, INI config
-parser, and renderers respectively — none of it belongs in this library.
-
-**Read before writing any code.** The agent should open and actually read `cavacore.c` in full
-(it's short) before starting the port. Do not port from memory or from general knowledge of how
-audio visualizers work — cava's specific constants and edge-case handling (bar cutoff collision
-resolution, the two-different-FFT-size bass/treble split, the exact gravity formula) are the
-entire value of doing a "port" instead of a "reimplementation," and they are not guessable.
+* `cavacore.c` / `cavacore.h` — the DSP core. Read it in full before touching `kava-core`.
+* `input/{pulse,alsa,jack,fifo,common}.c` — capture logic and sample scaling.
+* `cava.c` — only for the main-loop behaviour kava-tui reproduces: samples-per-frame budgeting,
+  sensitivity, monstercat/waves filters, stereo layout and mono mixing. Its CLI, INI parser and
+  `output/` renderers are not ported.
 
 ## 3. Workspace layout
 
-GitHub repo: `Kono-o/kava`. Note the facade crate itself is named `kava-lib`, not `kava` — the name
-`kava` is already taken on crates.io. The repo, project, and CLI-facing name are all still "kava";
-only the crates.io package name of the facade crate differs.
-
 ```
-kava/                    # repo root == cargo workspace root (Kono-o/kava)
-├── Cargo.toml            # workspace manifest
-├── .gitignore            # see 3.2 — keeps reference clone, build artifacts, test fixtures out
-├── kava-core/            # ported cavacore.c — pure DSP, zero I/O, no audio backend deps
-├── kava-input/           # AudioSource trait + 5 backend implementations
-├── kava-lib/             # facade crate — the actual public API, what users depend on
-├── parity-tests/         # gitignored build output only — see 3.2; the harness's own Rust/C
-│                         #   source under parity-tests/src (or similar) IS committed, only its
-│                         #   build artifacts and generated fixtures are ignored
-└── cava-reference/       # gitignored entirely — the cloned original C project, local-only
+kava/                 # repo root, cargo workspace (Kono-o/kava)
+├── kava-core/        # ported cavacore + cava's bar filters — pure DSP, no I/O
+├── kava-input/       # AudioSource trait, backends, backend auto-detection
+├── kava-lib/         # Kava facade: capture thread + cava-style frame pulling
+├── kava-tui/         # the visualizer (binary: `kava`)
+├── parity-tests/     # C-vs-Rust harness (source committed, build output ignored)
+└── cava-reference/   # gitignored clone of cava
 ```
 
-Only `kava-lib` (the facade crate) is meant to be a direct dependency for typical users. `kava-core`
-and `kava-input` are usable standalone (e.g. someone wanting only the DSP with their own capture
-loop, or only PipeWire capture with their own analysis), but the common path is depending on
-`kava-lib` alone.
+`kava-lib` is the crate library users depend on (the name `kava` is taken on crates.io).
+`Cargo.lock` is committed because the workspace ships a binary.
 
-Crate names on crates.io (if ever published): `kava-core`, `kava-input`, `kava-lib`.
+`.gitignore` keeps out `/cava-reference/`, `/target/`, parity build artifacts and fixtures, and
+editor cruft (`.idea/`, `.vscode/`, `*.swp`).
 
-### 3.1 Why the C reference clone must stay local-only
+## 4. kava-core
 
-`cava-reference/` (the clone of the original project) exists purely as reading material and as the
-build input for the parity-test harness (section 7). It is not part of the Rust project, contains
-no Rust code, and its own repo/license/history has nothing to do with this one. It must never be
-committed — see the `.gitignore` below.
+### 4.1 Port rules
 
-### 3.2 `.gitignore`
+* `cava_init` and `cava_execute` are ported line by line, **keeping C's numeric semantics**,
+  because they are part of the tuned behaviour:
+  * integer division where C divides ints: `min_bandwidth = rate / FFTbassbufferSize`,
+    `rate / 2` in the Nyquist check and relative cutoffs, `new_samples / channels` in the framerate
+    estimate;
+  * `float` (`f32`) where C computes in `float` (cutoff frequencies, relative cutoffs, the
+    `frequency_constant` operands) and `double` where C uses `double`;
+  * `int` (signed) for FFT bin indices, so the `lower - 1` arithmetic cannot underflow.
+* FFTW is replaced by `realfft`; both compute the same unnormalized r2c transform.
+* Constants are preserved: `1/2^28` EQ normalization, `^0.85` EQ boost, `0.028` fall step, the
+  `66 / framerate` modifiers, 100 Hz bass split, the initial `framerate = 75`.
+* Default `bass_cutoff` is 100 Hz and is the only init parameter cava hardcodes that kava exposes.
+  `gravity` and `integral` are kava extensions: multipliers on `gravity_mod` and `integral_mod`
+  that **default to 1.0**, so defaults are bit-for-bit cava.
 
-The committed repo should contain only the three Rust crates, the workspace manifest, and normal
-project files (README, LICENSE, this spec, CI config if added). No C sources, no build artifacts,
-no local test fixtures, no editor cruft. Use this `.gitignore` at the repo root:
+### 4.2 Samples
 
-```gitignore
-# The cloned C reference project — local reading/parity-testing material only,
-# never part of this Rust project, never committed.
-/cava-reference/
+Public input is interleaved `f32` normalized to `-1.0..=1.0`. The analyzer scales by 32768 before
+the ported math, which matches cava's 16-bit path (`input/common.c` feeds int16 values unscaled).
+`Analyzer::execute_raw(&[f64])` takes samples already on the int16 scale; it exists for the parity
+harness.
 
-# Parity test harness build artifacts (compiled cavacore.o/.a, C test binaries,
-# any bindgen output cached to disk, dumped comparison fixture files).
-/parity-tests/target/
-/parity-tests/*.o
-/parity-tests/*.a
-/parity-tests/fixtures/*.csv
-/parity-tests/fixtures/*.bin
+### 4.3 API
 
-# Standard Rust build output
-/target/
-**/target/
-
-# Editor/OS cruft
-.vscode/
-.idea/
-*.swp
-.DS_Store
-```
-
-Note on `Cargo.lock`: standard guidance is to commit it for binaries and skip it for pure libraries.
-Since `kava-lib` may ship an example binary (section 8, step 6) that people might run directly from
-a checkout, committing `Cargo.lock` is reasonable here — pick one approach and be consistent about
-it rather than leaving it ambiguous.
-
-## 4. kava-core: the ported DSP
-
-### 4.1 Scope
-
-Direct, faithful port of `cavacore.c`/`cavacore.h`. No I/O, no threads, no knowledge of ALSA/PulseAudio/
-anything else. Pure function: caller pushes interleaved `f64` (or `f32`, see 4.4) samples in, gets bar
-magnitudes out. This crate should be usable in a `no_std`-adjacent sense in spirit (no file I/O, no
-networking, no OS audio APIs) even though it will pull in `std` for `Vec` etc.
-
-### 4.2 Port procedure
-
-1. Translate `struct cava_plan` into a Rust struct (`Analyzer` internal state). Replace `malloc`'d
-   C arrays with `Vec<f64>` / `Vec<usize>` / `Vec<f32>` as appropriate. No raw pointers, no unsafe
-   required for this part.
-2. Port `cava_init` **line-by-line**, preserving variable names and operation order. This function's
-   correctness depends on order-dependent logic (each bar's cutoff can depend on the previous bar's
-   already-adjusted cutoff in the collision-resolution loop around line 237-266 of `cavacore.c`).
-   Do not "clean up" or reorder this logic while translating — port first, refactor never (if it
-   ain't broke...), since refactoring-while-translating is exactly how subtle bugs get introduced
-   that still produce plausible-looking output.
-3. Port `cava_execute` line-by-line: input buffer shift, Hann windowing (two window sizes — bass
-   buffer and mid/treble buffer), FFT execution, per-bar magnitude summation via `hypot`, EQ
-   application, autosens scaling, then the gravity/peak/integral smoothing block.
-4. Replace FFTW (`fftw_plan_dft_r2c_1d`, `fftw_execute`) with the `realfft` crate, which wraps
-   `rustfft` specifically for the real-input/complex-output case cava uses. No exotic FFTW behavior
-   is used (no wisdom files, no in-place transforms, no batched plans) — this is a straightforward
-   swap.
-5. Preserve the exact constants: the `1/2^28` EQ normalization factor, the `0.028` fall increment,
-   the `gravity_mod`/`integral_mod`/`framerate_mod` formulas, the `100` Hz hardcoded bass cutoff, the
-   `min_bandwidth` collision-avoidance value. These are tuned constants from cava's actual history;
-   changing any of them changes the feel of the output and is out of scope.
-
-### 4.3 Public API
-
-No config struct, no builder — same pattern as `Kava` (section 6.1). `Analyzer::new()` takes only
-what genuinely can't have a sane default (sample rate and channel count, since those describe the
-actual audio being fed in, not a taste/tuning choice), and every other parameter is a runtime
-setter with a documented default. This is a deliberate consistency choice: `Analyzer` and `Kava`
-should feel like the same kind of object to configure, not two different patterns layered on top
-of each other.
+`Analyzer::new(sample_rate, channels)` uses cava's defaults (32 bars, 50–10000 Hz, noise
+reduction 0.77, autosens on); `Analyzer::with_config(Config)` takes everything at once. Every
+parameter also has a setter, plus `set_config`. Changes to the band plan (bars, cutoffs, bass
+cutoff, format) re-run the ported init and reset state; tuning changes keep it. Validation is
+`cava_init`'s (bar count ≤ `fft/2 + 1`, cutoffs ≥ 1, low < high, high ≤ rate/2, rate in
+1..=384000) plus finite, non-negative tuning values.
 
 ```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelCount { Mono, Stereo }
-
-#[derive(Debug, thiserror::Error)]
-pub enum AnalyzerError {
-    #[error("number of bars must be at least 1")]
-    InvalidBarCount,
-    #[error("sample rate must be between 1 and 384000 Hz, got {0}")]
-    InvalidSampleRate(u32),
-    #[error("low_cutoff_hz ({low}) must be less than high_cutoff_hz ({high})")]
-    InvalidCutoffOrder { low: f32, high: f32 },
-    #[error("high_cutoff_hz ({high}) exceeds Nyquist frequency ({nyquist}) for sample rate {rate}")]
-    CutoffExceedsNyquist { high: f32, nyquist: f32, rate: u32 },
-    #[error("number of bars ({bars}) too high for FFT resolution at this sample rate (max {max})")]
-    TooManyBars { bars: usize, max: usize },
-}
-
-pub struct Analyzer { /* private: ported cava_plan fields */ }
-
-impl Analyzer {
-    pub fn new(sample_rate: u32, channels: ChannelCount) -> Result<Self, AnalyzerError>;
-    pub fn process(&mut self, samples: &[f32]) -> Option<Frame>;
-
-    pub fn bars(&self) -> usize;
-    pub fn sample_rate(&self) -> u32;
-    pub fn channels(&self) -> ChannelCount;
-    pub fn low_cutoff_hz(&self) -> f32;
-    pub fn high_cutoff_hz(&self) -> f32;
-    pub fn noise_reduction(&self) -> f64;
-    pub fn autosens(&self) -> bool;
-    pub fn gravity(&self) -> f64;
-    pub fn integral(&self) -> f64;
-    pub fn bass_cutoff_hz(&self) -> f32;
-
-    pub fn set_noise_reduction(&mut self, value: f64);
-    pub fn set_autosens(&mut self, enabled: bool);
-    pub fn set_gravity(&mut self, value: f64);
-    pub fn set_integral(&mut self, value: f64);
-    pub fn set_bars(&mut self, bars: usize) -> Result<(), AnalyzerError>;
-    pub fn set_cutoffs(&mut self, low_hz: f32, high_hz: f32) -> Result<(), AnalyzerError>;
-    pub fn set_bass_cutoff(&mut self, hz: f32) -> Result<(), AnalyzerError>;
-    pub fn set_format(&mut self, sample_rate: u32, channels: ChannelCount) -> Result<(), AnalyzerError>;
-}
-```
-
-### 4.3.1 Encapsulation rule
-
-No `pub` struct fields anywhere in stateful types. Every piece of state reachable only through
-setters/getters. Exception: plain data-carrying output types `Frame` and `BandValue` have `pub` fields.
-
-### 4.4 Sample format
-
-C core uses `f64`. Public API uses `f32`. Convert to `f64` internally where ported math requires it.
-
-### 4.5 Frame and BandValue
-
-```rust
-#[derive(Clone, Debug)]
 pub struct Frame {
-    pub bands: Vec<BandValue>,
-    pub rms: f32,
-    pub silent: bool,
+    pub bars: Vec<f32>,        // bars × channels: all left bars, then all right (cava order)
     pub channels: ChannelCount,
-    pub autosens_gain: f64,
+    pub silent: bool,          // every new sample was exactly zero
+    pub sensitivity: f64,      // autosens gain after this frame
 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Channel { Left, Right }
-
 impl Frame {
-    pub fn channel_bands(&self, channel: Channel) -> &[BandValue];
+    pub fn left(&self) -> &[f32];
+    pub fn right(&self) -> Option<&[f32]>;
+    pub fn per_channel(&self) -> usize;
 }
-
-#[derive(Clone, Copy, Debug)]
-pub struct BandValue {
-    pub freq_lo: f32,
-    pub freq_hi: f32,
-    pub value: f32,
-    pub raw_magnitude: f32,
-    pub value_db: f32,
-    pub peak: f32,
-    pub falling: bool,
+impl Analyzer {
+    pub fn process(&mut self, samples: &[f32]) -> &Frame;   // reuses its buffers, no per-frame alloc
+    pub fn band_edges(&self) -> &[f32];                     // cut_off_frequency, bars + 1 values
+    pub fn sensitivity(&self) -> f64;
+    pub fn framerate_estimate(&self) -> f64;
+    #[doc(hidden)] pub fn process_raw(&mut self, samples: &[f64]) -> &[f64]; // parity harness
 }
 ```
 
-## 5. kava-input: capture backends
+Output values are smoothed bar heights: `0..=1` with autosens, unbounded without. The first
+revision's `BandValue` (dB, "peak", "falling", raw magnitude) is dropped: those fields either
+duplicated internal smoothing state or were not well defined, and they forced an allocation per
+band per frame. Peak caps and dB are display concerns and live in kava-tui.
 
-### 5.1 The trait
+One deliberate deviation: when a call delivers fewer samples than channels, cava divides by zero
+in its framerate estimate and every later frame becomes NaN; kava skips the estimate for that
+call instead.
+
+### 4.4 Bar filters (`kava_core::filters`)
+
+Pure functions over bar heights, ported from `cava.c`:
+
+* `monstercat(bars, strength)` — `bars[m] = max(bars[z] / (strength*1.5)^d, bars[m])`.
+* `waves(bars, height)` — divide by 1.25, then spread with `d²` falloff, using cava's
+  `height / 912.76` normalizer for tall outputs.
+
+Both operate on heights in display units, as cava does after scaling bars to the terminal.
+
+## 5. kava-input
 
 ```rust
+/// Opening starts the stream; dropping stops it (no half-initialized states).
 pub trait AudioSource: Send {
-    fn start(&mut self) -> Result<(), SourceError>;
+    /// Interleaved, normalized f32 samples. Returns within READ_TIMEOUT (100 ms) even when no
+    /// audio arrives (Ok(0)), so the capture thread can stop promptly.
     fn read(&mut self, buf: &mut [f32]) -> Result<usize, SourceError>;
-    fn stop(&mut self);
-    fn sample_rate(&self) -> u32;
+    fn sample_rate(&self) -> u32;      // as negotiated
     fn channels(&self) -> ChannelCount;
-    fn description(&self) -> String;
+    fn description(&self) -> &str;
+    fn backend(&self) -> Backend;
 }
-
-#[derive(Debug, thiserror::Error)]
-pub enum SourceError {
-    #[error("backend unavailable: {0}")]
-    BackendUnavailable(String),
-    #[error("failed to open device/stream: {0}")]
-    OpenFailed(String),
-    #[error("capture stream error: {0}")]
-    StreamError(String),
-    #[error("backend does not support the requested format")]
-    UnsupportedFormat,
-}
+pub fn open(cfg: &SourceConfig) -> Result<Box<dyn AudioSource>, SourceError>;
+pub fn detect() -> Option<Backend>;
 ```
 
-### 5.2 Backends
+| Backend | Feature | Notes |
+|---|---|---|
+| PulseAudio | `pulse` (default) | Records `@DEFAULT_MONITOR@` (what is playing), not the default source (the microphone). Also serves PipeWire systems through pipewire-pulse. |
+| ALSA | `alsa` (default) | Needs a loopback device for output capture, as in cava. |
+| JACK | `jack` | Auto-connects to physical capture ports; lock-free handoff from the RT callback. |
+| FIFO | `fifo` (default) | Named pipe of s16/s32/f32 LE (mpd's `fifo` output, `parec`, ...); opened read-write so a vanishing writer is not EOF. |
+| Synthetic | always | Generated, real-time paced music-like signal for demos and tests (`kava --demo`). |
 
-| Backend | Feature flag | Crate | Notes |
-|---|---|---|---|
-| PipeWire | `pipewire` (default) | `pipewire` | Modern default |
-| PulseAudio | `pulse` (default) | `libpulse-binding` + `libpulse-simple-binding` | Monitor source |
-| ALSA | `alsa` (default) | `alsa` | Requires loopback device for output capture |
-| JACK | `jack` (default) | `jack` | Pro-audio |
-| FIFO | `fifo` (default) | std only | Named pipe |
+A native PipeWire backend is deferred: the Pulse API covers PipeWire desktops, and the native
+bindings need `libpipewire` headers that not every build host has. The `Backend` enum keeps room
+for it.
 
-### 5.3 Backend enum
+`Backend::Auto` resolves like cava does: Pulse if a server answers, then JACK if a server runs,
+then ALSA if the loopback device exists. `kava_input::detect()` exposes the result.
 
-```rust
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Backend {
-    PipeWire,
-    Pulse,
-    Alsa,
-    Jack,
-    Fifo(std::path::PathBuf),
-}
-```
+## 6. kava-lib
 
-## 6. kava-lib: facade crate
+### 6.1 Threading model
 
-### 6.1 API
+cava's own model: a capture thread pushes samples into a shared buffer; the **consumer** pulls
+them once per displayed frame and runs the analyzer. That keeps cava's framerate-dependent
+behaviour (autosens and smoothing adapt to how often `cava_execute` runs) and needs no extra
+channels:
 
-```rust
-pub struct Kava { /* private */ }
+* `Kava::frame(framerate)` takes the samples accumulated since the last call, budgeted like
+  cava's main loop (`samples_per_frame = rate / framerate`, with its underrun/overflow rules),
+  runs the analyzer and returns `&Frame`.
+* `Kava::waveform()` returns the most recent mono samples for oscilloscope displays.
+* Settings are plain setters on `Kava`, applied before the next `frame()`.
+* Capture errors are kept (`Kava::error()`) and the capture thread stops; `Kava::restart()`
+  reopens the backend.
+* Dropping `Kava` stops and joins the capture thread.
 
-#[derive(Debug, thiserror::Error)]
-pub enum KavaError {
-    #[error(transparent)]
-    Source(#[from] kava_input::SourceError),
-    #[error(transparent)]
-    Analyzer(#[from] kava_core::AnalyzerError),
-    #[error("kava is not running; call start() first")]
-    NotRunning,
-    #[error("kava is already running")]
-    AlreadyRunning,
-}
+The first revision's `ArcSwap<Frame>` + crossbeam command channel + `subscribe()` is dropped: it
+analyzed at capture rate rather than display rate (changing the feel), cloned frames for every
+reader, and duplicated settings across threads.
 
-impl Kava {
-    pub fn new(backend: Backend) -> Result<Self, KavaError>;
-    pub fn stop(&mut self);
-    pub fn start(&mut self) -> Result<(), KavaError>;
-    pub fn latest_frame(&self) -> Frame;
-    pub fn subscribe(&self) -> FrameReceiver;
+## 7. kava-tui
 
-    pub fn set_bars(&mut self, bars: usize) -> Result<(), KavaError>;
-    pub fn set_cutoffs(&mut self, low_hz: f32, high_hz: f32) -> Result<(), KavaError>;
-    pub fn set_bass_cutoff(&mut self, hz: f32) -> Result<(), KavaError>;
-    pub fn set_noise_reduction(&mut self, value: f64);
-    pub fn set_autosens(&mut self, enabled: bool);
-    pub fn set_gravity(&mut self, value: f64);
-    pub fn set_integral(&mut self, value: f64);
-    pub fn set_backend(&mut self, backend: Backend) -> Result<(), KavaError>;
+### 7.1 Stack
 
-    pub fn bars(&self) -> usize;
-    pub fn low_cutoff_hz(&self) -> f32;
-    pub fn high_cutoff_hz(&self) -> f32;
-    pub fn bass_cutoff_hz(&self) -> f32;
-    pub fn noise_reduction(&self) -> f64;
-    pub fn autosens(&self) -> bool;
-    pub fn gravity(&self) -> f64;
-    pub fn integral(&self) -> f64;
-    pub fn backend(&self) -> &Backend;
-    pub fn is_running(&self) -> bool;
-    pub fn sample_rate(&self) -> u32;
-    pub fn channels(&self) -> ChannelCount;
-    pub fn last_error(&self) -> Option<KavaError>;
-}
-```
+* **katatui** (`lua` feature) for the terminal, loop, signals, debug bar and hot reload.
+* **konfig** (`lua` + `kolor` features) for `~/.config/kava/config.lua` (a commented default is
+  written on first run), the built-in `konfig.*` Lua helpers, and `konfig.color.*`.
+* **kolor** for all color math (gradients in Oklab by default).
+* **mpris** (D-Bus) on a background thread; the UI never blocks on D-Bus.
 
-### 6.2 Threading model
+### 7.2 Configuration model
 
-Capture thread with ArcSwap<Frame> for lock-free reads, crossbeam bounded channel for commands.
+The config is a Lua file. Plain values (tables of options) configure kava; functions with
+well-known names are hooks. Everything has a default, so an empty config works. Unknown keys are
+reported (not silently ignored). Errors on reload keep the previous config running.
 
-### 6.3 FrameReceiver
+Option groups (full reference with defaults in the generated config and `kava --help-config`):
 
-```rust
-pub struct FrameReceiver(crossbeam_channel::Receiver<Frame>);
-impl FrameReceiver {
-    pub fn recv(&self) -> Result<Frame, RecvError>;
-    pub fn try_recv(&self) -> Result<Option<Frame>, RecvError>;
-    pub fn iter(&self) -> impl Iterator<Item = Frame> + '_;
-}
-```
+* `audio` — backend (`auto`, `pulse`, `alsa`, `jack`, `fifo`), source/device, rate, channels.
+* `analysis` — cutoffs, noise reduction, autosens, sensitivity, gravity, integral, monstercat,
+  waves, channel mode (`stereo`, `mono`, `left`, `right`), mono mix, reverse.
+* `layout` — direction (`up`, `down`, `left`, `right`, `center` mirrored on the value axis),
+  stereo arrangement (`mirror`, `split`, `overlay`), bar count or auto, bar width, spacing,
+  margins, alignment, fill.
+* `style` — shape (`bars` with ⅛-cell precision, `blocks`, `braille`, `dots`, `line`,
+  `area`, `scope` oscilloscope, `radial`, `chars` with a user glyph ramp), colors (gradient
+  stops), color mode (`vertical`, `horizontal`, `value`, `solid`, `cycle` over time), color
+  space, background, bold/dim, peaks (hold time, gravity, glyph, color), radial and scope
+  parameters.
+* `overlay` — built-in now-playing line, clock and FPS widgets with position, format and colors.
+* `keys` — key → built-in action name or Lua function.
+* `general` — fps, idle fps after N seconds of silence, debug bar.
+* `mpris` — enable, preferred player.
 
-## 7. Parity testing
+Settings are parsed by merging, in order: the full default tree, the config's values, command-line
+flags, and live overrides from `kava.set`. Merging over the defaults keeps nested defaults intact
+(`overlay.fps = { enabled = true }` keeps the widget's format). Hooks can live in the returned
+table or as globals.
 
-### 7.1 Harness
+### 7.3 Hooks (all optional)
 
-cc crate + bindgen, compile cavacore.c, generate FFI bindings, compare C and Rust outputs.
+| Hook | Called | Purpose |
+|---|---|---|
+| `bar_color(bar)` | per bar, per frame | return a color for that bar (overrides color mode) |
+| `bars(values, state)` | per frame | return a new list of bar values (custom filters, effects) |
+| `widgets(state)` | per frame | return text items: strings or `{ text, position, x, y, fg, bg, bold, italic, dim }` (not `overlay`, which is the option section) |
+| `on_frame(state)` | per frame | react to audio/time, e.g. `kava.set("style.colors", ...)` |
+| `on_key(key)` | per key press | return `true` when handled |
+| `on_track(track)` | when the MPRIS track changes | theming per track, notifications |
+| `init(rt)`, `tick(rt)` | startup/reload, every tick | katatui's generic hooks |
 
-### 7.2 Required tests
+`state` carries `bars`, `peaks`, `energy`, `bass`, `mid`, `treble`, `silent`, `time`, `dt`,
+`width`, `height`, `fps` and `mpris` (track snapshot or `nil`). Hook errors appear in the debug
+log and on screen; they never crash kava.
 
-- Pure silence
-- 80 Hz sine (bass)
-- 8000 Hz sine (treble)
-- 50-10000 Hz sweep
-- White noise at different amplitudes
-- Loud→silence transition
-- Mono and stereo
-- Non-default bar count
+### 7.4 Lua API (read-only globals; their source is built into kava, not the config)
 
-Epsilon: 1e-6 relative tolerance.
+* `konfig.*` — generic helpers (math, easing, tables, strings, time, env, logging, `color.*`).
+* `kava.*` — `set(path, value)`, `apply(table)`, `get(path?)`, `reset(path?)`, `action(name)`,
+  `quit()`, `reload()`, `notify(text, secs)`, `toggle_debug()`, `size()`, `time()`, `dt()`, `fps()`,
+  `energy()`, `bass()`, `mid()`, `treble()`, `beat()`, `silent()`, `sensitivity()`, `bars()`,
+  `peaks()`, `frequencies()`, `source()`, `version()`; helpers: `themes`, `theme_names`,
+  `theme(name)`, `presets`, `preset(name)`; `bar_color` factories `by_index`, `by_value`,
+  `by_frequency`, `cycle`, `by_channel`, `flash_on_beat`; hook helpers `every(secs, fn)`,
+  `on_beat(fn)`, `smoother(speed)`, `toggle(path)`, `cycle_option(path, list)`.
+* `mpris.*` — `available()`, `player()`, `players()`, `select(pattern)`, `status()`, `track()`,
+  `title()`, `artist()`, `album()`, `position()`, `length()`, `progress()`, `volume()`,
+  `art_url()`, `shuffle()`, `loop_status()`, `error()`, `now_playing(fmt, fallback)`,
+  `progress_bar(width)`; actions `play_pause()`, `play()`, `pause()`, `stop()`, `next()`,
+  `previous()`, `seek(seconds)`, `set_position(seconds)`, `set_volume(v)`, `volume_up/down()`,
+  `set_shuffle(on)`, `toggle_shuffle()`, `set_loop(mode)`, `cycle_loop()`.
 
-## 8. Build order
+Both globals are deep read-only proxies: assigning to them raises an error naming the table,
+and the helper source is compiled into the binary rather than copied into the config.
 
-1. Clone and read cavacore.c/h ✓
-2. Set up parity test harness
-3. Port kava-core
-4. kava-input backends: FIFO, PipeWire, PulseAudio, ALSA, JACK
-5. kava-lib facade
-6. Integration example
+### 7.5 Rendering
+
+All shapes draw into one cell grid with per-cell glyph, foreground, background and modifiers.
+Shapes needing sub-cell precision use either eighth blocks (axis-aligned, with the reverse-video
+trick for top/right-anchored growth) or a braille canvas (2×4 dots per cell). Directions are a
+coordinate transform, so every shape works in every direction it makes sense for. Colors are
+resolved per cell from the color mode, or per bar from `bar_color`.
+
+## 8. Testing
+
+* **Parity**: compile `cavacore.c` (cc + bindgen + fftw3), feed identical int16-scale `f64`
+  input to both, compare every bar of every frame at 1e-6 relative tolerance (absolute 1e-9 near
+  zero). Cases: silence (mono/stereo), 80 Hz, 8 kHz, 50–10000 Hz sweep, white noise at several
+  amplitudes, loud→silence, stereo, autosens off, non-default bars and cutoffs, odd sample rates,
+  variable chunk sizes. FFTW's planner is not thread-safe, so the harness serializes C calls.
+* Unit tests for filters, layout math, renderers (snapshot grids), color modes, config parsing,
+  and the Lua API.
+* An end-to-end run of the binary in a pseudo-terminal fed by the synthetic backend: every
+  shape and direction, key actions, Lua hooks, live reload (good and broken), resize, signals.
 
 ## 9. Non-goals
 
-- No metadata/MPRIS
-- No macOS/Windows
-- No raw FFT spectrum in Frame
-- No backend auto-detection
-- No async API
-- No rendering code
+* macOS/Windows.
+* GPU/SDL output (the terminal is the target).
+* A raw FFT spectrum in `Frame`.
+
+## 10. Changes from revision 1
+
+| Revision 1 | Now | Why |
+|---|---|---|
+| Library only; rendering and MPRIS out of scope | kava-tui is the product; MPRIS and rendering in scope | The point of the project is a better cava. |
+| "Port line by line" without numeric rules | Explicit int/float semantics | Float math where C uses integer division changes band plans. |
+| `gravity`/`integral` with gravity default 1.5 | Extensions, both default 1.0 | Non-identity defaults made the port diverge from cava. |
+| `BandValue` with dB/peak/falling | `Frame { bars }` + `band_edges()` | Ill-defined fields, per-band allocation. |
+| ArcSwap + crossbeam, analysis on capture thread | Consumer pulls per frame (cava's model) | Matches cava's framerate-dependent feel, simpler. |
+| PipeWire native backend (default) | Deferred; Pulse covers PipeWire | Bindings unbuildable without headers; old code recorded nothing. |
+| Pulse default source | `@DEFAULT_MONITOR@` | The default source is the microphone. |
+| No auto-detection | `Backend::Auto` | A TUI needs to just work, as cava does. |
+| Parity at 1e-6 with parallel tests | Same tolerance, serialized FFTW | Parallel FFTW planning corrupts the heap. |

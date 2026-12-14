@@ -1,15 +1,15 @@
 [package]
 name = "parity-tests"
-version = "0.1.0"
+description = "Bit-level comparison of kava-core against cava's C core"
+version.workspace = true
 edition = "2021"
+license.workspace = true
 publish = false
 
 [dependencies]
-kava-core = { path = "../kava-core" }
+kava-core.workspace = true
 
 [build-dependencies]
-cc = "1"
-pkg-config = "0.3"
-bindgen = "0.71"
-
-[dev-dependencies]
+cc = "1.2"
+pkg-config = "0.3.34"
+bindgen = "0.72.1"  # 0.73 accepts syn 3 but does not build with it

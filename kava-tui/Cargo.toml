@@ -1,0 +1,33 @@
+[package]
+name = "kava-tui"
+description = "A modern, Lua-scriptable terminal audio visualizer in the spirit of cava"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["audio", "visualizer", "cava", "terminal", "tui"]
+categories = ["multimedia::audio", "command-line-utilities"]
+
+[[bin]]
+name = "kava"
+path = "src/main.rs"
+
+[dependencies]
+kava-lib.workspace = true
+katatui = { workspace = true, features = ["lua"] }
+kolor.workspace = true
+clap.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+mpris.workspace = true
+unicode-width = "0.2.3"
+
+[features]
+default = ["pulse", "alsa", "fifo"]
+pulse = ["kava-lib/pulse"]
+alsa = ["kava-lib/alsa"]
+fifo = ["kava-lib/fifo"]
+jack = ["kava-lib/jack"]
+
+[lints]
+workspace = true
